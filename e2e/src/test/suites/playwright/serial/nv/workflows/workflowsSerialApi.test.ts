@@ -12,6 +12,7 @@ import {
     objectGenerator,
     orgUnitUtils,
     tags,
+    waitUtils,
     workflowUtils,
     workloadsUtilsV2
 } from '../../../../../../modules/helpers';
@@ -19,25 +20,33 @@ import {
     supportedFrom,
     SupportedVersions
 } from '../../../../../../modules/helpers/utils/SupporetedEnvsUtils';
+import { kubeCli } from '../../../../../../modules/cli';
 import { Project } from '../../../../../../modules/api/apis/orgUnitApi';
 import { Phase } from '../../../../../../modules/api/apis/workloadsApi/generated/model/phase';
-import { Workflow } from '../../../../../../modules/api/apis/workloadsApi/generated/api';
+import {
+    Preemptibility,
+    Workflow,
+    WorkflowProgressEntryStatus,
+    WorkflowProgressEntryType
+} from '../../../../../../modules/api/apis/workloadsApi/generated/api';
 
 supportedFrom(SupportedVersions.V3_1)(function () {
     test.describe(`Native Workflow Serial API Tests, tags: ${tags.tool.api} ${tags.resource.workloads} ${tags.teams.loong}`, function () {
-        test.skip(
-            true,
-            'Blocked by https://github.com/run-ai/devops-tracker/issues/143: CI cluster lacks Argo Workflow CRD at v1alpha1'
-        );
-
         const PHASE_TIMEOUT_SEC = 120;
         let defaultNodePoolId: string;
         let defaultNodePoolName: string;
         let createdWorkflowIds: string[] = [];
         let createdProjectIds: string[] = [];
         let createdNodePools: Array<{ id: number; name: string; nodeName: string; labelKey: string }> = [];
+        let kaiFlagModified = false;
+        let prevEvictionArg: string | undefined;
 
         test.beforeAll(async () => {
+            test.skip(
+                !(await workflowUtils.hasArgoWorkflowCrd()),
+                'Requires the Argo Workflow CRD serving v1alpha1'
+            );
+
             const defaultNp = await nodePoolUtils.getDefaultNodePoolFromBackend();
             defaultNodePoolId = String(defaultNp.id);
             defaultNodePoolName = defaultNp.name;
@@ -80,6 +89,14 @@ supportedFrom(SupportedVersions.V3_1)(function () {
             createdWorkflowIds = [];
             createdProjectIds = [];
             createdNodePools = [];
+
+            if (kaiFlagModified) {
+                await kubeCli
+                    .setSchedulingShardArg('update-pod-eviction-condition', prevEvictionArg ?? null)
+                    .catch((e) => logger.warn('Failed to restore KAI update-pod-eviction-condition flag', e));
+                kaiFlagModified = false;
+                prevEvictionArg = undefined;
+            }
         });
 
         test('Select different node pools for different groups (T6741018)', async () => {
@@ -151,6 +168,226 @@ supportedFrom(SupportedVersions.V3_1)(function () {
                 const execPod = pods.find((p) => p.metadata?.labels?.['run.ai/workflow-task'] === 'exec');
                 expect(execPod).toBeDefined();
                 expect(execPod?.spec?.nodeName).toBe(poolBNode);
+            });
+        });
+
+        test('Preempt a workflow task and apply its retry policy (T6740998)', async () => {
+            test.setTimeout(300000);
+            let lowProject: Project;
+            let highProject: Project;
+            let nodeGpuCounts: number[] = [16];
+            let contenderGpus = 16;
+
+            await test.step('Enable update-pod-eviction-condition on KAI scheduler', async () => {
+                kaiFlagModified = true;
+                prevEvictionArg = await kubeCli.setSchedulingShardArg(
+                    'update-pod-eviction-condition',
+                    'true'
+                );
+            });
+
+            await test.step('Create low-quota and high-quota projects on default node pool', async () => {
+                const nodes = await kubeCli.CoreV1Api.listNode();
+                const gpuCounts = nodes.items
+                    .map((n) => Number(n.status?.allocatable?.['nvidia.com/gpu'] ?? '0'))
+                    .filter((c) => c > 0);
+                nodeGpuCounts = gpuCounts.length > 0 ? gpuCounts : [16];
+                contenderGpus = Math.min(...nodeGpuCounts);
+                const totalGpus = nodeGpuCounts.reduce((sum, c) => sum + c, 0);
+
+                [lowProject, highProject] = await Promise.all([
+                    orgUnitUtils.createProjectAndValidate({
+                        name: objectGenerator.generateNameByPrefix('nw-low'),
+                        clusterId: flowRootState.cluster.uuid,
+                        resources: [
+                            {
+                                nodePool: { id: defaultNodePoolId, name: defaultNodePoolName },
+                                gpu: { deserved: 0 }
+                            }
+                        ]
+                    }),
+                    orgUnitUtils.createProjectAndValidate({
+                        name: objectGenerator.generateNameByPrefix('nw-high'),
+                        clusterId: flowRootState.cluster.uuid,
+                        resources: [
+                            {
+                                nodePool: { id: defaultNodePoolId, name: defaultNodePoolName },
+                                gpu: { deserved: totalGpus }
+                            }
+                        ]
+                    })
+                ]);
+                createdProjectIds.push(lowProject.id, highProject.id);
+            });
+
+            await test.step('Verify preemptible retryable task is marked Preempted and resumes after contender finishes', async () => {
+                const wfLow = await workflowUtils.createWorkflow(
+                    objectGenerator.generateNameByPrefix('wf-preempt-retry'),
+                    flowRootState.cluster.uuid,
+                    String(lowProject.id),
+                    {
+                        nodePools: [defaultNodePoolName],
+                        priorityClass: 'low',
+                        preemptibility: Preemptibility.Preemptible,
+                        compute: nodeGpuCounts.map((gpus, i) => ({
+                            ...workflowUtils.buildGpuCompute(gpus),
+                            name: `gpu-${i}`
+                        })),
+                        groups: [
+                            {
+                                name: 'g1',
+                                tasks: nodeGpuCounts.map((_, i) =>
+                                    workflowUtils.buildPythonTask(
+                                        `t${i + 1}`,
+                                        'import signal, time; signal.signal(signal.SIGTERM, lambda *_: time.sleep(4)); time.sleep(20)',
+                                        { computeRef: `gpu-${i}`, retry: { limit: 1 } }
+                                    )
+                                )
+                            }
+                        ]
+                    }
+                );
+                createdWorkflowIds.push(wfLow.workloadId);
+
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wfLow.workloadId],
+                    Phase.Running,
+                    PHASE_TIMEOUT_SEC
+                );
+
+                const wfHigh = await workflowUtils.createWorkflow(
+                    objectGenerator.generateNameByPrefix('wf-contender-1'),
+                    flowRootState.cluster.uuid,
+                    String(highProject.id),
+                    {
+                        nodePools: [defaultNodePoolName],
+                        priorityClass: 'high',
+                        preemptibility: Preemptibility.NonPreemptible,
+                        compute: [workflowUtils.buildGpuCompute(contenderGpus)],
+                        groups: [
+                            {
+                                name: 'g1',
+                                tasks: [
+                                    workflowUtils.buildShellTask('t1', 'sleep 5; echo HIGH_DONE', {
+                                        computeRef: 'gpu'
+                                    })
+                                ]
+                            }
+                        ]
+                    }
+                );
+                createdWorkflowIds.push(wfHigh.workloadId);
+
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wfHigh.workloadId, wfLow.workloadId],
+                    Phase.Completed,
+                    PHASE_TIMEOUT_SEC
+                );
+
+                const entries = await workflowUtils.waitForWorkflowProgress(
+                    wfLow.workloadId,
+                    (list) =>
+                        list.some(
+                            (e) =>
+                                e.type === WorkflowProgressEntryType.Task &&
+                                e.status === WorkflowProgressEntryStatus.Preempted
+                        ),
+                    'Wait for at least one preempted attempt in /progress',
+                    60
+                );
+
+                expect(
+                    entries.some(
+                        (e) =>
+                            e.type === WorkflowProgressEntryType.Task &&
+                            e.status === WorkflowProgressEntryStatus.Preempted
+                    )
+                ).toBe(true);
+            });
+
+            await test.step('Verify retry.limit=0 task fails on first preemption while preserving Preempted status', async () => {
+                const wfNoRetry = await workflowUtils.createWorkflow(
+                    objectGenerator.generateNameByPrefix('wf-preempt-noretry'),
+                    flowRootState.cluster.uuid,
+                    String(lowProject.id),
+                    {
+                        nodePools: [defaultNodePoolName],
+                        priorityClass: 'low',
+                        preemptibility: Preemptibility.Preemptible,
+                        compute: nodeGpuCounts.map((gpus, i) => ({
+                            ...workflowUtils.buildGpuCompute(gpus),
+                            name: `gpu-${i}`
+                        })),
+                        groups: [
+                            {
+                                name: 'g1',
+                                tasks: nodeGpuCounts.map((_, i) =>
+                                    workflowUtils.buildPythonTask(
+                                        `t${i + 1}`,
+                                        'import signal, time; signal.signal(signal.SIGTERM, lambda *_: time.sleep(4)); time.sleep(60)',
+                                        { computeRef: `gpu-${i}`, retry: { limit: 0 } }
+                                    )
+                                )
+                            }
+                        ]
+                    }
+                );
+                createdWorkflowIds.push(wfNoRetry.workloadId);
+
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wfNoRetry.workloadId],
+                    Phase.Running,
+                    PHASE_TIMEOUT_SEC
+                );
+
+                const wfHigh2 = await workflowUtils.createWorkflow(
+                    objectGenerator.generateNameByPrefix('wf-contender-2'),
+                    flowRootState.cluster.uuid,
+                    String(highProject.id),
+                    {
+                        nodePools: [defaultNodePoolName],
+                        priorityClass: 'high',
+                        preemptibility: Preemptibility.NonPreemptible,
+                        compute: [workflowUtils.buildGpuCompute(contenderGpus)],
+                        groups: [
+                            {
+                                name: 'g1',
+                                tasks: [
+                                    workflowUtils.buildShellTask('t1', 'echo HIGH2', {
+                                        computeRef: 'gpu'
+                                    })
+                                ]
+                            }
+                        ]
+                    }
+                );
+                createdWorkflowIds.push(wfHigh2.workloadId);
+
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wfNoRetry.workloadId],
+                    Phase.Failed,
+                    PHASE_TIMEOUT_SEC
+                );
+
+                const entries = await workflowUtils.waitForWorkflowProgress(
+                    wfNoRetry.workloadId,
+                    (list) =>
+                        list.some(
+                            (e) =>
+                                e.type === WorkflowProgressEntryType.Task &&
+                                e.status === WorkflowProgressEntryStatus.Preempted
+                        ),
+                    'Wait for non-retryable preempted task to show Preempted in /progress',
+                    60
+                );
+
+                expect(
+                    entries.some(
+                        (e) =>
+                            e.type === WorkflowProgressEntryType.Task &&
+                            e.status === WorkflowProgressEntryStatus.Preempted
+                    )
+                ).toBe(true);
             });
         });
     });

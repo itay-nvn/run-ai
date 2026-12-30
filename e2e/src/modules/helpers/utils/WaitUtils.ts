@@ -703,6 +703,41 @@ export class WaitUtils {
         );
     }
 
+    async waitForDeploymentArgRollout(
+        deploymentName: string,
+        namespace: string,
+        argName: string,
+        expectedValue: string | null,
+        timeout = 90
+    ): Promise<void> {
+        await this.waitForCondition(
+            async () => {
+                const dep = await kubeCli.AppsV1Api.readNamespacedDeployment({
+                    name: deploymentName,
+                    namespace
+                });
+                const args = dep.spec?.template?.spec?.containers?.[0]?.args ?? [];
+                const argMatches =
+                    expectedValue === null
+                        ? !args.some((a) => a === `--${argName}` || a.startsWith(`--${argName}=`))
+                        : args.some((a) => a === `--${argName}=${expectedValue}`);
+                const generationSynced =
+                    (dep.status?.observedGeneration ?? 0) >= (dep.metadata?.generation ?? 0);
+                const ready =
+                    dep.status?.replicas === 1 &&
+                    dep.status?.updatedReplicas === 1 &&
+                    dep.status?.readyReplicas === 1 &&
+                    dep.status?.availableReplicas === 1;
+
+                return argMatches && generationSynced && ready;
+            },
+            `Wait for ${namespace}/${deploymentName} rollout with ${argName}=${expectedValue}`,
+            true,
+            timeout,
+            3
+        );
+    }
+
     async waitForJobToBeFinished(
         jobName: string,
         namespaceName: string,

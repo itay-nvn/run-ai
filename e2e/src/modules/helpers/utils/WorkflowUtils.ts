@@ -5,6 +5,7 @@
 
 import http from 'http';
 import axios from 'axios';
+import { StatusCodes } from 'http-status-codes';
 import { V1Pod } from '@kubernetes/client-node';
 import { workloadsCrudService } from '../../api';
 import {
@@ -13,6 +14,7 @@ import {
     WorkflowCreationRequest,
     WorkflowProgressEntry,
     WorkflowProgressResponse,
+    WorkflowRunState,
     WorkflowSpecSpec,
     WorkflowTask
 } from '../../api/apis/workloadsApi/generated/api';
@@ -61,6 +63,19 @@ export class WorkflowUtils {
         return pods.items;
     }
 
+    async hasArgoWorkflowCrd(version = 'v1alpha1'): Promise<boolean> {
+        const argoWorkflowCrd = await kubeCli.ApiextensionsV1Api.readCustomResourceDefinition({
+            name: 'workflows.argoproj.io'
+        }).catch((error) => {
+            if (error.code !== StatusCodes.NOT_FOUND) {
+                throw error;
+            }
+
+            return undefined;
+        });
+        return Boolean(argoWorkflowCrd?.spec.versions.some((v) => v.name === version && v.served));
+    }
+
     async getTaskAttemptLogs(
         projectName: string,
         externalWorkloadName: string,
@@ -92,6 +107,16 @@ export class WorkflowUtils {
     ): Promise<{ response: http.IncomingMessage; body: HttpResponse }> {
         this.setToken(accessToken);
         return workloadsCrudService.workflowsApi.deleteWorkflow(workloadId);
+    }
+
+    async cancelWorkflow(
+        workloadId: string,
+        accessToken = flowRootState.users.system_administrator.accessToken
+    ): Promise<{ response: http.IncomingMessage; body: HttpResponse }> {
+        this.setToken(accessToken);
+        return workloadsCrudService.workflowsApi.setWorkflowRunState(workloadId, {
+            value: WorkflowRunState.Cancel
+        });
     }
 
     async getWorkflowProgress(
@@ -182,7 +207,7 @@ export class WorkflowUtils {
         };
     }
 
-    buildPeerHttpScript(selfName: string, port: number, peers: Array<[string, number]>): string {
+    buildPeerHttpScript(selfName: string, port: number, peers: Array<[string, number]>, holdSec = 0): string {
         return [
             'import os, socket, threading, time, urllib.request, http.server, socketserver',
             'os.makedirs("/tmp/www", exist_ok=True); os.chdir("/tmp/www")',
@@ -215,9 +240,9 @@ export class WorkflowUtils {
             '            break',
             '        except Exception: time.sleep(1)',
             '    else: raise RuntimeError(f"Failed to reach {p_env}")',
-            'for _ in range(30):',
-            '    if hits >= len(peers): break',
-            '    time.sleep(1)'
+            ...(holdSec > 0
+                ? [`time.sleep(${holdSec})`]
+                : ['for _ in range(30):', '    if hits >= len(peers): break', '    time.sleep(1)'])
         ].join('\n');
     }
 
@@ -264,6 +289,37 @@ export class WorkflowUtils {
         ]);
         const pgItems = (podGroups as { items?: unknown[] })?.items ?? [];
         return { servicesCount: services.items.length, podGroupsCount: pgItems.length };
+    }
+
+    buildS3StageScript(stage: string, parentStage?: string, verifyReadOnly = false): string {
+        const lines = [
+            'import json, pathlib, hashlib',
+            'data = {}',
+            ...(parentStage
+                ? [
+                      `p = pathlib.Path("/mnt/in/${parentStage}/result.json")`,
+                      'raw = p.read_bytes()',
+                      'obj = json.loads(raw)',
+                      `assert obj["stage"] == "${parentStage}"`,
+                      `data["${parentStage}"] = hashlib.sha256(raw).hexdigest()`
+                  ]
+                : []),
+            ...(parentStage && verifyReadOnly
+                ? [
+                      `probe = pathlib.Path("/mnt/in/${parentStage}/.qa-write-probe")`,
+                      'try:',
+                      '    probe.write_text("probe")',
+                      '    raise AssertionError("upstream input dir should be read-only")',
+                      'except OSError:',
+                      '    print("INPUT_READ_ONLY", flush=True)'
+                  ]
+                : []),
+            'out = pathlib.Path("/mnt/out")',
+            'out.mkdir(parents=True, exist_ok=True)',
+            `(out / "result.json").write_text(json.dumps({"stage": "${stage}", "parents": data}))`,
+            `print("STAGE_DONE_${stage}", flush=True)`
+        ];
+        return lines.join('\n');
     }
 
     async deleteWorkflowAndWaitCleanup(

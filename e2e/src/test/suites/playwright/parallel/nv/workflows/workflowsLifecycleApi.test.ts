@@ -12,6 +12,7 @@ import {
     objectGenerator,
     orgUnitUtils,
     tags,
+    waitUtils,
     workflowUtils,
     workloadsUtilsV2
 } from '../../../../../../modules/helpers';
@@ -23,6 +24,7 @@ import { kubeCli } from '../../../../../../modules/cli';
 import { Project } from '../../../../../../modules/api/apis/orgUnitApi';
 import { Phase } from '../../../../../../modules/api/apis/workloadsApi/generated/model/phase';
 import {
+    UidGidSource,
     Workflow,
     WorkflowProgressEntryStatus,
     WorkflowSpecSpec,
@@ -37,6 +39,35 @@ supportedFrom(SupportedVersions.V3_1)(function () {
         let project: Project;
         let projectNs: string;
         let createdWorkflowIds: string[] = [];
+        let minioDeployed = false;
+        let minioSecretName: string | undefined;
+
+        const setupMinioAndSeed = async (): Promise<{
+            bucket: string;
+            endpointUrl: string;
+            secretName: string;
+        }> => {
+            const bucket = objectGenerator.generateNameByPrefix('wf-s3');
+            const secretName = objectGenerator.generateNameByPrefix('wf-s3-sec');
+            minioDeployed = true;
+            minioSecretName = secretName;
+
+            await kubeCli.deployMinio(projectNs);
+            await kubeCli.createMinioService(projectNs);
+            await waitUtils.waitForService('minio-service', projectNs);
+            await kubeCli.createSecret(secretName, projectNs, {
+                AccessKeyId: Buffer.from('minioadmin').toString('base64'),
+                SecretKey: Buffer.from('minioadmin').toString('base64')
+            });
+
+            await kubeCli.createS3Bucket('minio-seed-pod', projectNs, bucket, 'existing-dir/seed.txt');
+
+            return {
+                bucket,
+                endpointUrl: `http://minio-service.${projectNs}.svc.cluster.local:9000`,
+                secretName
+            };
+        };
 
         const track = (id: string): string => {
             createdWorkflowIds.push(id);
@@ -57,18 +88,8 @@ supportedFrom(SupportedVersions.V3_1)(function () {
         };
 
         test.beforeAll(async () => {
-            const argoWorkflowCrd = await kubeCli.ApiextensionsV1Api.readCustomResourceDefinition({
-                name: 'workflows.argoproj.io'
-            }).catch((error) => {
-                if (error.code !== StatusCodes.NOT_FOUND) {
-                    throw error;
-                }
-                return undefined;
-            });
             test.skip(
-                !argoWorkflowCrd?.spec.versions.some(
-                    (version) => version.name === 'v1alpha1' && version.served
-                ),
+                !(await workflowUtils.hasArgoWorkflowCrd()),
                 'Requires the Argo Workflow CRD serving v1alpha1'
             );
 
@@ -102,6 +123,17 @@ supportedFrom(SupportedVersions.V3_1)(function () {
                 }
             });
             createdWorkflowIds = [];
+
+            if (minioDeployed) {
+                await Promise.allSettled([
+                    ...(minioSecretName ? [kubeCli.deleteSecret(minioSecretName, projectNs)] : []),
+                    kubeCli.deletePod('minio-seed-pod', projectNs),
+                    kubeCli.deleteMinioService(projectNs),
+                    kubeCli.deleteMinio(projectNs)
+                ]);
+                minioDeployed = false;
+                minioSecretName = undefined;
+            }
         });
 
         test.afterAll(async () => {
@@ -187,7 +219,7 @@ supportedFrom(SupportedVersions.V3_1)(function () {
             });
         });
 
-        test('Run a CMD-only image with its default command and with task arguments', async () => {
+        test('Run a CMD-only image with its default command and with task arguments (T6741024)', async () => {
             // BusyBox defaults to sh with no ENTRYPOINT. With stdin closed, sh exits successfully.
             const task = { image: 'busybox:1.37', computeRef: 'cpu' };
             const workflow = await submitCpuAndTrack('wf-image-cmd', {
@@ -553,6 +585,544 @@ supportedFrom(SupportedVersions.V3_1)(function () {
                 );
                 expect(entries.find((e) => e.path === 'g1(1).worker-b')?.status).toBe(
                     WorkflowProgressEntryStatus.Completed
+                );
+            });
+        });
+
+        test('Run sequential DAG workflow with S3 artifact passing, non-root read-only inputs, and existing-path checks (T6740988)', async () => {
+            test.setTimeout(240000);
+            const minio = await setupMinioAndSeed();
+            const s3Storage = {
+                s3: [
+                    {
+                        name: 'data',
+                        bucket: minio.bucket,
+                        url: minio.endpointUrl,
+                        accessKeySecret: minio.secretName
+                    }
+                ]
+            };
+
+            await test.step('Verify 3-stage S3 DAG with non-root read-only process and post-completion spec', async () => {
+                const wf = await submitCpuAndTrack('wf-s3-dag', {
+                    storage: s3Storage,
+                    groups: [
+                        {
+                            name: 'fetch',
+                            tasks: [
+                                workflowUtils.buildPythonTask(
+                                    'fetch',
+                                    workflowUtils.buildS3StageScript('fetch'),
+                                    {
+                                        storageRef: [
+                                            {
+                                                name: 'data',
+                                                type: WorkflowStorageType.S3,
+                                                output: { mountPath: '/mnt/out' }
+                                            }
+                                        ]
+                                    }
+                                )
+                            ]
+                        },
+                        {
+                            name: 'process',
+                            dependsOn: ['fetch'],
+                            tasks: [
+                                workflowUtils.buildPythonTask(
+                                    'process',
+                                    workflowUtils.buildS3StageScript('process', 'fetch', true),
+                                    {
+                                        security: {
+                                            uidGidSource: UidGidSource.Custom,
+                                            runAsUid: 1000,
+                                            runAsGid: 1000,
+                                            runAsNonRoot: true
+                                        },
+                                        storageRef: [
+                                            {
+                                                name: 'data',
+                                                type: WorkflowStorageType.S3,
+                                                inputs: [
+                                                    {
+                                                        group: 'fetch',
+                                                        task: 'fetch',
+                                                        mountPath: '/mnt/in/fetch'
+                                                    }
+                                                ],
+                                                output: { mountPath: '/mnt/out' }
+                                            }
+                                        ]
+                                    }
+                                )
+                            ]
+                        },
+                        {
+                            name: 'aggregate',
+                            dependsOn: ['process'],
+                            tasks: [
+                                workflowUtils.buildPythonTask(
+                                    'aggregate',
+                                    workflowUtils.buildS3StageScript('aggregate', 'process'),
+                                    {
+                                        storageRef: [
+                                            {
+                                                name: 'data',
+                                                type: WorkflowStorageType.S3,
+                                                inputs: [
+                                                    {
+                                                        group: 'process',
+                                                        task: 'process',
+                                                        mountPath: '/mnt/in/process'
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                )
+                            ]
+                        }
+                    ]
+                });
+
+                await workloadsUtilsV2.waitForWorkloadsPhase([wf.workloadId], Phase.Completed, 240);
+                const { body: fetched } = await workflowUtils.getWorkflow(wf.workloadId);
+                expect(fetched.spec?.groups).toHaveLength(3);
+                expect(fetched.spec?.storage?.s3?.[0]?.bucket).toBe(minio.bucket);
+            });
+
+            await test.step('Verify empty upstream output creates empty folder for downstream', async () => {
+                const wfEmpty = await submitCpuAndTrack('wf-s3-empty', {
+                    storage: s3Storage,
+                    groups: [
+                        {
+                            name: 'empty-producer',
+                            tasks: [
+                                workflowUtils.buildShellTask('producer', 'echo NO_OUTPUT', {
+                                    storageRef: [
+                                        {
+                                            name: 'data',
+                                            type: WorkflowStorageType.S3,
+                                            output: { mountPath: '/mnt/out' }
+                                        }
+                                    ]
+                                })
+                            ]
+                        },
+                        {
+                            name: 'empty-consumer',
+                            dependsOn: ['empty-producer'],
+                            tasks: [
+                                workflowUtils.buildShellTask(
+                                    'consumer',
+                                    'test -d /mnt/in/p && test -z "$(ls -A /mnt/in/p)"',
+                                    {
+                                        storageRef: [
+                                            {
+                                                name: 'data',
+                                                type: WorkflowStorageType.S3,
+                                                inputs: [
+                                                    {
+                                                        group: 'empty-producer',
+                                                        task: 'producer',
+                                                        mountPath: '/mnt/in/p'
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                )
+                            ]
+                        }
+                    ]
+                });
+
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wfEmpty.workloadId],
+                    Phase.Completed,
+                    PHASE_TIMEOUT_SEC
+                );
+            });
+
+            await test.step('Verify existing S3 directory succeeds and missing directory fails', async () => {
+                const [wfExist, wfMissing] = await Promise.all([
+                    submitCpuAndTrack('wf-s3-exist', {
+                        storage: {
+                            s3: [
+                                {
+                                    name: 'data',
+                                    bucket: minio.bucket,
+                                    url: minio.endpointUrl,
+                                    accessKeySecret: minio.secretName
+                                }
+                            ]
+                        },
+                        groups: [
+                            {
+                                name: 'read-existing',
+                                tasks: [
+                                    workflowUtils.buildShellTask('reader', 'test -f /mnt/in/seed.txt', {
+                                        storageRef: [
+                                            {
+                                                name: 'data',
+                                                type: WorkflowStorageType.S3,
+                                                inputs: [
+                                                    {
+                                                        directory: 'existing-dir',
+                                                        mountPath: '/mnt/in'
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    })
+                                ]
+                            }
+                        ]
+                    }),
+                    submitCpuAndTrack('wf-s3-missing', {
+                        storage: {
+                            s3: [
+                                {
+                                    name: 'data',
+                                    bucket: minio.bucket,
+                                    url: minio.endpointUrl,
+                                    accessKeySecret: minio.secretName
+                                }
+                            ]
+                        },
+                        groups: [
+                            {
+                                name: 'read-missing',
+                                tasks: [
+                                    workflowUtils.buildShellTask('reader', 'ls /mnt/in', {
+                                        storageRef: [
+                                            {
+                                                name: 'data',
+                                                type: WorkflowStorageType.S3,
+                                                inputs: [
+                                                    {
+                                                        directory: 'does-not-exist',
+                                                        mountPath: '/mnt/in'
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    })
+                                ]
+                            }
+                        ]
+                    })
+                ]);
+                await Promise.all([
+                    workloadsUtilsV2.waitForWorkloadsPhase(
+                        [wfExist.workloadId],
+                        Phase.Completed,
+                        PHASE_TIMEOUT_SEC
+                    ),
+                    workloadsUtilsV2.waitForWorkloadsPhase(
+                        [wfMissing.workloadId],
+                        Phase.Failed,
+                        PHASE_TIMEOUT_SEC
+                    )
+                ]);
+            });
+        });
+
+        test('Run simulator and policy through native hostnames and lead completion (T6740989)', async () => {
+            let wf: Workflow;
+
+            await test.step('Submit collect-style workflow with leader=simulator and long-running policy', async () => {
+                wf = await submitCpuAndTrack('wf-sim-policy', {
+                    groups: [
+                        {
+                            name: 'sim-group',
+                            leader: 'simulator',
+                            tasks: [
+                                workflowUtils.buildPythonTask(
+                                    'policy',
+                                    workflowUtils.buildPeerHttpScript('policy', 8080, [], 60),
+                                    {}
+                                ),
+                                workflowUtils.buildPythonTask(
+                                    'simulator',
+                                    workflowUtils.buildPeerHttpScript('simulator', 8081, [
+                                        ['RUNAI_HOST_POLICY', 8080]
+                                    ]),
+                                    {}
+                                )
+                            ]
+                        },
+                        {
+                            name: 'collect',
+                            dependsOn: ['sim-group'],
+                            tasks: [workflowUtils.buildShellTask('collect', 'echo COLLECTED')]
+                        }
+                    ]
+                });
+            });
+
+            await test.step('Verify simulator completes, stops policy, and collect runs to completion', async () => {
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wf.workloadId],
+                    Phase.Completed,
+                    PHASE_TIMEOUT_SEC
+                );
+                const entries = await workflowUtils.waitForWorkflowProgress(
+                    wf.workloadId,
+                    (list) =>
+                        list.find((e) => e.path === 'collect(1).collect')?.status ===
+                        WorkflowProgressEntryStatus.Completed,
+                    'Wait for collect stage to complete after lead-driven sim-group ends',
+                    60
+                );
+                expect(entries.find((e) => e.path === 'sim-group(1).simulator')?.status).toBe(
+                    WorkflowProgressEntryStatus.Completed
+                );
+                expect(entries.find((e) => e.path === 'sim-group(1).policy')?.status).not.toBe(
+                    WorkflowProgressEntryStatus.Completed
+                );
+            });
+        });
+
+        test('Use the lead result even when another task has failed (T6740994)', async () => {
+            let wfPass: Workflow;
+            let wfFail: Workflow;
+
+            await test.step('Submit lead-wins-pass and lead-fails workflows', async () => {
+                [wfPass, wfFail] = await Promise.all([
+                    submitCpuAndTrack('wf-lead-pass', {
+                        groups: [
+                            {
+                                name: 'g1',
+                                leader: 'lead',
+                                tasks: [
+                                    workflowUtils.buildShellTask('lead', 'sleep 6; echo LEAD_OK'),
+                                    workflowUtils.buildShellTask('worker-a', 'exit 7')
+                                ]
+                            }
+                        ]
+                    }),
+                    submitCpuAndTrack('wf-lead-fail', {
+                        groups: [
+                            {
+                                name: 'g1',
+                                leader: 'lead',
+                                tasks: [
+                                    workflowUtils.buildShellTask('lead', 'sleep 3; exit 7'),
+                                    workflowUtils.buildShellTask('worker-a', 'sleep 60')
+                                ]
+                            }
+                        ]
+                    })
+                ]);
+            });
+
+            await test.step('Verify lead success completes group and lead failure fails group', async () => {
+                await Promise.all([
+                    workloadsUtilsV2.waitForWorkloadsPhase(
+                        [wfPass.workloadId],
+                        Phase.Completed,
+                        PHASE_TIMEOUT_SEC
+                    ),
+                    workloadsUtilsV2.waitForWorkloadsPhase(
+                        [wfFail.workloadId],
+                        Phase.Failed,
+                        PHASE_TIMEOUT_SEC
+                    )
+                ]);
+            });
+        });
+
+        test('Synchronize group task commands after preparation (explicitly enabled and default) (T6740993)', async () => {
+            let wfSync: Workflow;
+            let wfTimeout: Workflow;
+
+            await test.step('Submit synchronizedStart enabled=true and timeout=15 workflows', async () => {
+                [wfSync, wfTimeout] = await Promise.all([
+                    submitCpuAndTrack('wf-sync-on', {
+                        groups: [
+                            {
+                                name: 'g1',
+                                synchronizedStart: { enabled: true },
+                                tasks: [
+                                    workflowUtils.buildShellTask('fast-a', 'echo FAST_A'),
+                                    workflowUtils.buildShellTask('fast-b', 'echo FAST_B'),
+                                    workflowUtils.buildShellTask('slow-c', 'echo SLOW_C')
+                                ]
+                            }
+                        ]
+                    }),
+                    submitCpuAndTrack('wf-sync-timeout', {
+                        groups: [
+                            {
+                                name: 'g1',
+                                leader: 'fast',
+                                synchronizedStart: { enabled: true, timeoutSeconds: 15 },
+                                tasks: [
+                                    workflowUtils.buildShellTask('fast', 'echo FAST'),
+                                    workflowUtils.buildShellTask('never-ready', 'sleep 60', {
+                                        image: 'invalid.local/does-not-exist:1'
+                                    })
+                                ]
+                            }
+                        ]
+                    })
+                ]);
+            });
+
+            await test.step('Verify synchronized group completes cleanly', async () => {
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wfSync.workloadId],
+                    Phase.Completed,
+                    PHASE_TIMEOUT_SEC
+                );
+            });
+
+            await test.step('Verify synchronizedStart timeout triggers failure when peer is delayed', async () => {
+                const entries = await workflowUtils.waitForWorkflowProgress(
+                    wfTimeout.workloadId,
+                    (list) =>
+                        list.find((e) => e.path === 'g1(1).fast')?.status ===
+                        WorkflowProgressEntryStatus.Failed,
+                    'Wait for fast task to fail on synchronizedStart timeout in /progress',
+                    90
+                );
+                expect(entries.find((e) => e.path === 'g1(1).fast')?.status).toBe(
+                    WorkflowProgressEntryStatus.Failed
+                );
+            });
+        });
+
+        test('Allow independent command start when synchronization is disabled (T6741011)', async () => {
+            let wf: Workflow;
+
+            await test.step('Submit group with synchronizedStart.enabled=false and fast/slow tasks', async () => {
+                wf = await submitCpuAndTrack('wf-sync-off', {
+                    groups: [
+                        {
+                            name: 'g1',
+                            synchronizedStart: { enabled: false },
+                            tasks: [
+                                workflowUtils.buildShellTask('fast', 'echo FAST_DONE'),
+                                workflowUtils.buildShellTask('slow', 'sleep 15; echo SLOW_DONE')
+                            ]
+                        }
+                    ]
+                });
+            });
+
+            await test.step('Verify fast task completes while slow task is still running', async () => {
+                const entries = await workflowUtils.waitForWorkflowProgress(
+                    wf.workloadId,
+                    (list) =>
+                        list.find((e) => e.path === 'g1(1).fast')?.status ===
+                        WorkflowProgressEntryStatus.Completed,
+                    'Wait for fast task to complete independently while slow task runs',
+                    90
+                );
+                expect(entries.find((e) => e.path === 'g1(1).fast')?.status).toBe(
+                    WorkflowProgressEntryStatus.Completed
+                );
+                expect(entries.find((e) => e.path === 'g1(1).slow')?.status).not.toBe(
+                    WorkflowProgressEntryStatus.Completed
+                );
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wf.workloadId],
+                    Phase.Completed,
+                    PHASE_TIMEOUT_SEC
+                );
+            });
+        });
+
+        test('Cancel queued and running workflows while retaining status and logs (T6740999)', async () => {
+            let wfRunning: Workflow;
+            let wfPending: Workflow;
+
+            await test.step('Submit running workflow and unschedulable pending workflow', async () => {
+                [wfRunning, wfPending] = await Promise.all([
+                    submitCpuAndTrack('wf-cancel-run', {
+                        groups: [
+                            {
+                                name: 'g1',
+                                tasks: [workflowUtils.buildShellTask('t1', 'echo BEFORE_CANCEL; sleep 120')]
+                            },
+                            {
+                                name: 'g2',
+                                dependsOn: ['g1'],
+                                tasks: [workflowUtils.buildShellTask('t2', 'echo SHOULD_NOT_RUN')]
+                            }
+                        ]
+                    }),
+                    submitCpuAndTrack('wf-cancel-pend', {
+                        compute: [workflowUtils.buildGpuCompute(999)],
+                        groups: [
+                            {
+                                name: 'g1',
+                                tasks: [
+                                    workflowUtils.buildShellTask('t1', 'echo NEVER_RUN', {
+                                        computeRef: 'gpu'
+                                    })
+                                ]
+                            }
+                        ]
+                    })
+                ]);
+                await Promise.all([
+                    workloadsUtilsV2.waitForWorkloadsPhase(
+                        [wfRunning.workloadId],
+                        Phase.Running,
+                        PHASE_TIMEOUT_SEC
+                    ),
+                    workloadsUtilsV2.waitForWorkloadsPhase(
+                        [wfPending.workloadId],
+                        Phase.Pending,
+                        PHASE_TIMEOUT_SEC
+                    )
+                ]);
+            });
+
+            await test.step('Verify running pod logs, cancel both workflows, and verify Stopped status', async () => {
+                const runEntries = await workflowUtils.waitForWorkflowProgress(
+                    wfRunning.workloadId,
+                    (list) => Boolean(list.find((e) => e.path === 'g1(1).t1')?.podId),
+                    'Wait for running podId in /progress',
+                    60
+                );
+                const t1PodUid = runEntries.find((e) => e.path === 'g1(1).t1')?.podId;
+                const pods = await workflowUtils.listWorkflowPods(projectNs, wfRunning.name);
+                const t1PodName = pods.find((p) => p.metadata?.uid === t1PodUid)?.metadata?.name;
+                expect(t1PodName).toBeDefined();
+                const podLog = await kubeCli.CoreV1Api.readNamespacedPodLog({
+                    name: t1PodName as string,
+                    namespace: projectNs,
+                    container: 'main'
+                });
+
+                expect(podLog).toContain('BEFORE_CANCEL');
+
+                await Promise.all([
+                    workflowUtils.cancelWorkflow(wfRunning.workloadId),
+                    workflowUtils.cancelWorkflow(wfPending.workloadId)
+                ]);
+                await workloadsUtilsV2.waitForWorkloadsPhase(
+                    [wfRunning.workloadId, wfPending.workloadId],
+                    Phase.Stopped,
+                    PHASE_TIMEOUT_SEC
+                );
+
+                const entries = await workflowUtils.waitForWorkflowProgress(
+                    wfRunning.workloadId,
+                    (list) =>
+                        list.find((e) => e.path === 'g1(1).t1')?.status ===
+                        WorkflowProgressEntryStatus.Stopped,
+                    'Wait for canceled task t1 to show Stopped in /progress',
+                    60
+                );
+                expect(entries.find((e) => e.path === 'g1(1).t1')?.status).toBe(
+                    WorkflowProgressEntryStatus.Stopped
+                );
+                expect(entries.find((e) => e.path === 'g2')?.status).toBe(
+                    WorkflowProgressEntryStatus.NotStarted
                 );
             });
         });
